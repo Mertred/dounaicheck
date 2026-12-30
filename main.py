@@ -9,11 +9,17 @@ import re
 import sys
 import time
 import requests
+import io
 import ddddocr
+from PIL import Image, ImageEnhance, ImageOps
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from datetime import datetime, timedelta
 
+if sys.stdout and hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if sys.stderr and hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 # 动态定位当前运行目录（兼容 .py 运行和打包后的 .exe 运行）
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.dirname(sys.executable)
@@ -85,6 +91,7 @@ def log(*args):
     except Exception:
         pass
 
+
 def load_config() -> tuple[str, str]:
     """读取 config.json，若不存在则自动生成模板"""
     if not os.path.exists(CONFIG_FILE):
@@ -118,11 +125,49 @@ _ocr_instance = None
 
 
 def get_ocr():
-    """按需延迟加载 OCR 模型，避免配置错误时白白等待模型初始化"""
+    """按需延迟加载 ddddocr 模型"""
     global _ocr_instance
     if _ocr_instance is None:
         _ocr_instance = ddddocr.DdddOcr(show_ad=False)
     return _ocr_instance
+
+
+def preprocess_image(img_bytes: bytes, threshold: int = 160) -> bytes:
+    """将验证码放大、转灰度、增强对比度并二值化，降低干扰线影响"""
+    img = Image.open(io.BytesIO(img_bytes)).convert("L")
+    # 放大 2 倍提高小字/汉字识别率
+    img = img.resize((img.width * 2, img.height * 2), Image.Resampling.LANCZOS)
+    img = ImageEnhance.Contrast(img).enhance(2.0)
+    img = ImageOps.autocontrast(img)
+    # 简单阈值二值化
+    img = img.point(lambda x: 0 if x < threshold else 255, "1")
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def recognize_and_calc(img_bytes: bytes) -> tuple[str, str]:
+    """先识别原图，失败则尝试二值化预处理图；返回 (ocr原文, 计算结果)"""
+    ocr = get_ocr()
+
+    # 策略 1：原图直接识别
+    raw_text = ocr.classification(img_bytes)
+    try:
+        return raw_text, calculate_expression(raw_text)
+    except ValueError:
+        pass
+
+    # 策略 2：放大 + 二值化去噪后再识别一次（尝试两个不同阈值）
+    for th in (140, 180):
+        proc_bytes = preprocess_image(img_bytes, threshold=th)
+        proc_text = ocr.classification(proc_bytes)
+        try:
+            return proc_text, calculate_expression(proc_text)
+        except ValueError:
+            raw_text = f"{raw_text} | th{th}:{proc_text}"
+
+    raise ValueError(f"无法解析算式: 原文='{raw_text}'")
 
 
 def create_session() -> requests.Session:
@@ -282,7 +327,7 @@ def calculate_expression(expr_str: str) -> str:
 
 
 def get_captcha_code(
-    captcha_type: str = "login", referer: str = BASE_URL + LOGIN_PAGE, max_retries=6
+    captcha_type: str = "login", referer: str = BASE_URL + LOGIN_PAGE, max_retries=10
 ) -> str:
     for attempt in range(1, max_retries + 1):
         try:
@@ -304,16 +349,13 @@ def get_captcha_code(
                 raise ValueError("未匹配到 Base64 图片数据")
 
             img_bytes = base64.b64decode(match.group(1))
-            text = get_ocr().classification(img_bytes)
-            log(f"[{captcha_type}] 验证码第 {attempt} 次 OCR 识别: '{text}'")
-
-            result = calculate_expression(text)
-            log(f"[{captcha_type}] 算式计算结果: {result}")
+            text, result = recognize_and_calc(img_bytes)
+            log(f"[{captcha_type}] 验证码第 {attempt} 次识别成功: '{text}' -> {result}")
             return result
 
         except Exception as e:
             log(f"第 {attempt} 次解析失败 ({e})，正在自动换一张...")
-            time.sleep(1.2)
+            time.sleep(1.0)
 
     raise RuntimeError("连续多次验证码识别失败")
 
@@ -392,7 +434,9 @@ def sign(max_retries: int = 3) -> bool:
     for attempt in range(1, max_retries + 1):
         if attempt > 1:
             retry_delay = random.uniform(2.0, 4.0)
-            log(f"🔄 等待 {retry_delay:.1f} 秒后进行第 {attempt}/{max_retries} 次签到尝试...")
+            log(
+                f"🔄 等待 {retry_delay:.1f} 秒后进行第 {attempt}/{max_retries} 次签到尝试..."
+            )
             time.sleep(retry_delay)
 
         try:
@@ -415,7 +459,9 @@ def sign(max_retries: int = 3) -> bool:
 
         try:
             log("弹出签到框，正在获取验证码 (type=checkin)...")
-            sign_captcha_val = get_captcha_code(captcha_type="checkin", referer=user_page)
+            sign_captcha_val = get_captcha_code(
+                captcha_type="checkin", referer=user_page
+            )
         except Exception as e:
             log(f"⚠️ 第 {attempt}/{max_retries} 次获取签到验证码失败: {e}")
             continue
@@ -451,7 +497,10 @@ def sign(max_retries: int = 3) -> bool:
             data = resp.json()
             log("签到响应:", data)
         except ValueError:
-            log(f"⚠️ 第 {attempt}/{max_retries} 次签到返回非 JSON 数据:", resp.text[:500])
+            log(
+                f"⚠️ 第 {attempt}/{max_retries} 次签到返回非 JSON 数据:",
+                resp.text[:500],
+            )
             continue
 
         msg = str(data.get("msg", ""))
